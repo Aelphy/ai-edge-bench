@@ -59,6 +59,7 @@ Optimizations at the Layer tier are classified into two categories:
 
 | Directory | Purpose |
 | :--- | :--- |
+| [catalog/](catalog/README.md) | Declarative multi-model layer catalog (`aeb.layer.catalog/1`), reusable hyperparameter registry (`hyperparams.json`), JSON Schema, and HuggingFace `config.json` scouting (`scripts/layer_catalog.py`). |
 | [subgraphs/](subgraphs/README.md) | Self-contained C++ subgraph benchmarks & two-level FP64 numerical verifiers for LiteRT (XNNPACK / YNNPACK), Direct YNNPACK C API, and `llama.cpp` / `ggml` CPU. |
 | [suites/](suites/README.md) | Layer benchmark suite definitions (e.g., [gemma4-31b-cpu-apple-m5-max.json](suites/gemma4-31b-cpu-apple-m5-max.json)). |
 | [scripts/](scripts/README.md) | Whole-subgraph roofline report generator ([generate_layer_report.py](scripts/generate_layer_report.py)) and interactive dashboard builder ([update_dashboard.py](scripts/update_dashboard.py)). |
