@@ -1,0 +1,81 @@
+{
+  "schema": "aeb.layer.sweep/1",
+  "name": "standalone-norm-softmax-proactive",
+  "description": "Proactive sweep over standalone RMSNorm and Softmax blocks across unseen hidden/sequence dimensions and custom datatypes (fp32, bf16, fp8_e4m3).",
+  "hyperparams": "../catalog/hyperparams.json",
+  "workloads": [
+    {
+      "id_prefix": "rmsnorm",
+      "kind": "norm",
+      "base_params": {
+        "norm_type": "rmsnorm",
+        "eps": 1e-06
+      },
+      "axes": {
+        "hidden_size": [
+          2048,
+          3072,
+          4096,
+          5376
+        ]
+      },
+      "dtype_profiles": [
+        "fp32",
+        "bf16",
+        {
+          "name": "fp8_e4m3_exp",
+          "weight_dtype": "fp8_e4m3",
+          "activation_dtype": "fp8_e4m3",
+          "accumulator_dtype": "fp32"
+        }
+      ],
+      "regimes": [
+        {
+          "mode": "decode",
+          "batch_size": 1,
+          "seq_len": 1,
+          "kv_len": 1,
+          "threads": 1
+        },
+        {
+          "mode": "prefill",
+          "batch_size": 1,
+          "seq_len": 128,
+          "kv_len": 128,
+          "threads": 1
+        }
+      ]
+    },
+    {
+      "id_prefix": "softmax",
+      "kind": "softmax",
+      "base_params": {
+        "num_heads": 8
+      },
+      "axes": {
+        "dim": [
+          128,
+          1024,
+          4096
+        ],
+        "logit_softcap": [
+          0.0,
+          30.0
+        ]
+      },
+      "dtype_profiles": [
+        "fp32",
+        "bf16"
+      ],
+      "regimes": [
+        {
+          "mode": "decode",
+          "batch_size": 1,
+          "seq_len": 1,
+          "kv_len": 128,
+          "threads": 1
+        }
+      ]
+    }
+  ]
+}

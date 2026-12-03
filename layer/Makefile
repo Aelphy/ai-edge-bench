@@ -34,7 +34,7 @@ dashboard:
 	python3 scripts/update_dashboard.py
 
 test: validate
-	python3 -m py_compile scripts/generate_layer_report.py scripts/update_dashboard.py dashboards/update_dashboard.py scripts/layer_catalog.py
+	python3 -m py_compile scripts/generate_layer_report.py scripts/update_dashboard.py dashboards/update_dashboard.py scripts/layer_catalog.py scripts/layer_sweep.py
 	python3 -m unittest discover -s scripts -p 'test*.py'
 	python3 -c 'import json; json.load(open("$(SUITE_ARM64)"))'
 	@if [ -d "$(REPORT_DIR_ARM64)/raw" ]; then \

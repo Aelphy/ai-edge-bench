@@ -1,0 +1,89 @@
+{
+  "schema": "aeb.layer.sweep/1",
+  "name": "unseen-transformer-mixed-dtypes",
+  "description": "Proactive design-space sweep over unseen transformer block shapes and mixed/future quantization profiles (bf16, qb4w_b32, mixed attention INT4 + MLP INT2, and experimental mxfp4).",
+  "hyperparams": "../catalog/hyperparams.json",
+  "workloads": [
+    {
+      "id_prefix": "unseen_block",
+      "kind": "composite_block",
+      "base_params": {
+        "num_heads": 24,
+        "num_kv_heads": 6,
+        "intermediate_size": 12288,
+        "gated": true,
+        "attention_k_eq_v": false,
+        "sliding_window": 1024
+      },
+      "axes": {
+        "hidden_size": [
+          3072,
+          4096
+        ],
+        "head_dim": [
+          128,
+          192
+        ]
+      },
+      "constraints": [
+        "num_heads_divisible_by_kv_heads",
+        "head_dim_even"
+      ],
+      "dtype_profiles": [
+        "bf16",
+        "qb4w_b32",
+        {
+          "name": "mixed_attn4_mlp2_kv8",
+          "extends": "qb4w_b32",
+          "kv_dtype": "q8_0",
+          "role_overrides": {
+            "attn_qkv": {
+              "dtype": "qb4w_b32",
+              "block_size": 32
+            },
+            "attn_o": {
+              "dtype": "qb4w_b32",
+              "block_size": 32
+            },
+            "ffn_gate_up": {
+              "dtype": "qc2w_b32",
+              "block_size": 32
+            },
+            "ffn_down": {
+              "dtype": "qc2w_b32",
+              "block_size": 32
+            },
+            "norm": {
+              "dtype": "bf16"
+            }
+          }
+        },
+        {
+          "name": "mxfp4_experimental",
+          "weight_dtype": "mxfp4",
+          "activation_dtype": "bf16",
+          "accumulator_dtype": "fp32",
+          "kv_dtype": "q8_0",
+          "block_size": 32,
+          "bits_per_weight": 4.25
+        }
+      ],
+      "regimes": [
+        {
+          "mode": "prefill",
+          "batch_size": 1,
+          "seq_len": 1024,
+          "kv_len": 1024,
+          "threads": 8
+        },
+        {
+          "mode": "decode",
+          "batch_size": 1,
+          "seq_len": 1,
+          "kv_len": 4096,
+          "threads": 8
+        }
+      ]
+    }
+  ]
+}
