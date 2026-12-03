@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -138,7 +139,7 @@ class ReferenceOpsAdapter final : public BlockBenchAdapter {
   }
 
   AdapterStatus ReadOutput(std::vector<float>* out,
-                           std::vector<int64_t>* shape) const override {
+                           std::vector<int64_t>* shape) override {
     *out = output_;
     *shape = {rows_, cols_};
     return AdapterStatus::Ok();
@@ -223,9 +224,9 @@ int main(int argc, char** argv) {
     else if (arg == "--out" && i + 1 < argc)
       out_path = argv[++i];
     else if (arg == "--trials" && i + 1 < argc)
-      cfg.trials = std::stoi(argv[++i]);
+      cfg.trials = std::atoi(argv[++i]);
     else if (arg == "--warmup" && i + 1 < argc) {
-      cfg.warmup_iters = std::stoi(argv[++i]);
+      cfg.warmup_iters = std::atoi(argv[++i]);
     } else if (arg == "--machine" && i + 1 < argc) {
       cfg.machine = argv[++i];
     }
@@ -236,14 +237,18 @@ int main(int argc, char** argv) {
     return 2;
   }
 
-  try {
-    const auto plan = LoadWorkloadPlan(plan_path);
-    ReferenceOpsAdapter adapter;
-    const auto results = RunWorkloadPlan(adapter, plan, cfg);
-    WriteAdapterResultsJson(out_path, adapter.Name(), cfg.machine, results);
-    return 0;
-  } catch (const std::exception& e) {
-    std::cerr << "[reference_ops_adapter] ERROR: " << e.what() << "\n";
+  std::vector<WorkloadSpec> plan;
+  if (auto s = LoadWorkloadPlan(plan_path, &plan); !s.ok()) {
+    std::cerr << "[reference_ops_adapter] ERROR: " << s.message << "\n";
     return 1;
   }
+  ReferenceOpsAdapter adapter;
+  const auto results = RunWorkloadPlan(adapter, plan, cfg);
+  if (auto s = WriteAdapterResultsJson(out_path, adapter.Name(), cfg.machine,
+                                       results);
+      !s.ok()) {
+    std::cerr << "[reference_ops_adapter] ERROR: " << s.message << "\n";
+    return 1;
+  }
+  return 0;
 }

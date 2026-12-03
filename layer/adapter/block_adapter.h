@@ -1,11 +1,8 @@
 // Runtime-agnostic C++17 Block Benchmark Adapter contract for Level 2 (layer/).
 //
-// Zero external dependencies (pure C++17 stdlib + POSIX clock_gettime).
-// Any existing block or standalone op implementation (LiteRT Tensor API, ggml,
-// YNNPACK, XNNPACK, ExecuTorch, ONNX Runtime, or a custom C++ kernel) can
-// include this header, implement the 4-method `BlockBenchAdapter` interface,
-// and benchmark both scouted catalog workloads and unseen configurations with
-// custom/mixed datatypes without reimplementing the block's math.
+// Zero external dependencies (pure C++17 stdlib + POSIX clock_gettime),
+// 100% `-fno-exceptions` clean so it compiles natively in Google3, LiteRT,
+// Android NDK, ExecuTorch, ggml, and standalone C++17 toolchains.
 
 #ifndef AEB_LAYER_ADAPTER_BLOCK_ADAPTER_H_
 #define AEB_LAYER_ADAPTER_BLOCK_ADAPTER_H_
@@ -16,14 +13,13 @@
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <map>
 #include <sstream>
-#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -204,7 +200,6 @@ struct QuantizedTensor {
 inline uint16_t FloatToBFloat16(float x) {
   uint32_t u = 0;
   std::memcpy(&u, &x, sizeof(u));
-  // Round-to-nearest-even to BF16.
   uint32_t rounding = 0x7FFFu + ((u >> 16) & 1u);
   return static_cast<uint16_t>((u + rounding) >> 16);
 }
@@ -226,7 +221,6 @@ class SyntheticTensorFactory {
     std::vector<float> out(count);
     for (size_t i = 0; i < count; ++i) {
       state = SplitMix64(state);
-      // Map top 24 bits uniformly to [-scale, +scale].
       const double u = static_cast<double>(state >> 40) / double(1ULL << 24);
       out[i] = static_cast<float>((2.0 * u - 1.0) * scale);
     }
@@ -245,10 +239,10 @@ class SyntheticTensorFactory {
                                          int64_t cols, int bits,
                                          int block_size = 0,
                                          float scale = 0.5f) const {
-    if (bits != 8 && bits != 4 && bits != 2) {
-      throw std::invalid_argument("SyntheticTensorFactory: bits must be 2/4/8");
-    }
     QuantizedTensor qt;
+    if ((bits != 8 && bits != 4 && bits != 2) || rows <= 0 || cols <= 0) {
+      return qt;
+    }
     qt.rows = rows;
     qt.cols = cols;
     qt.bits = bits;
@@ -364,28 +358,18 @@ class BlockBenchAdapter {
  public:
   virtual ~BlockBenchAdapter() = default;
 
-  // Human-readable backend/adapter identifier (e.g. "litert-tensor-ynnpack").
   virtual std::string Name() const = 0;
 
-  // Returns true if this adapter handles `kind` ("composite_block", "norm",
-  // "softmax", "attention", "mlp", etc.).
   virtual bool SupportsKind(const std::string& kind) const = 0;
 
-  // Binds an existing block/op implementation to `spec`. Must return
-  // `AdapterStatus::Unsupported(reason)` when the requested shape, dtype, or
-  // feature is not implemented by this backend.
   virtual AdapterStatus Prepare(const WorkloadSpec& spec,
                                 const SyntheticTensorFactory& factory) = 0;
 
-  // Executes one timed iteration of the prepared workload.
   virtual AdapterStatus RunOnce() = 0;
 
-  // Copies the latest output tensor to host FP32 for fidelity checks.
   virtual AdapterStatus ReadOutput(std::vector<float>* out,
-                                   std::vector<int64_t>* shape) const = 0;
+                                   std::vector<int64_t>* shape) = 0;
 
-  // Optional FP64 golden reference for self-checking adapters. Default returns
-  // `false` (external harness supplies reference).
   virtual bool ComputeReferenceFp64(const WorkloadSpec& /*spec*/,
                                     const SyntheticTensorFactory& /*factory*/,
                                     std::vector<double>* /*ref_out*/) const {
@@ -394,7 +378,7 @@ class BlockBenchAdapter {
 };
 
 // -----------------------------------------------------------------------------
-// Minimal Self-Contained JSON Parser & Writer for Workload Plans / Results
+// Exception-Free Minimal JSON Parser & Writer
 // -----------------------------------------------------------------------------
 
 namespace detail {
@@ -430,12 +414,15 @@ class JsonParser {
  public:
   explicit JsonParser(const std::string& src) : s_(src) {}
 
-  JsonValue Parse() {
+  bool Parse(JsonValue* out, std::string* err) {
     SkipWs();
-    JsonValue v = ParseValue();
+    if (!ParseValue(out, err)) return false;
     SkipWs();
-    if (pos_ != s_.size()) throw std::runtime_error("Trailing JSON tokens");
-    return v;
+    if (pos_ != s_.size()) {
+      *err = "Trailing JSON tokens";
+      return false;
+    }
+    return true;
   }
 
  private:
@@ -446,64 +433,85 @@ class JsonParser {
     }
   }
 
-  JsonValue ParseValue() {
+  bool ParseValue(JsonValue* out, std::string* err) {
     SkipWs();
-    if (pos_ >= s_.size()) throw std::runtime_error("Unexpected end of JSON");
+    if (pos_ >= s_.size()) {
+      *err = "Unexpected end of JSON";
+      return false;
+    }
     char c = s_[pos_];
-    if (c == '{') return ParseObject();
-    if (c == '[') return ParseArray();
-    if (c == '"') return JsonValue{ParseString()};
+    if (c == '{') return ParseObject(out, err);
+    if (c == '[') return ParseArray(out, err);
+    if (c == '"') {
+      std::string str;
+      if (!ParseString(&str, err)) return false;
+      *out = JsonValue{std::move(str)};
+      return true;
+    }
     if (c == 't') {
-      Expect("true");
-      return JsonValue{true};
+      if (!Expect("true", err)) return false;
+      *out = JsonValue{true};
+      return true;
     }
     if (c == 'f') {
-      Expect("false");
-      return JsonValue{false};
+      if (!Expect("false", err)) return false;
+      *out = JsonValue{false};
+      return true;
     }
     if (c == 'n') {
-      Expect("null");
-      return JsonValue{nullptr};
+      if (!Expect("null", err)) return false;
+      *out = JsonValue{nullptr};
+      return true;
     }
-    return ParseNumber();
+    return ParseNumber(out, err);
   }
 
-  void Expect(const char* lit) {
+  bool Expect(const char* lit, std::string* err) {
     const size_t n = std::strlen(lit);
     if (s_.compare(pos_, n, lit) != 0) {
-      throw std::runtime_error(std::string("Expected ") + lit);
+      *err = std::string("Expected ") + lit;
+      return false;
     }
     pos_ += n;
+    return true;
   }
 
-  std::string ParseString() {
-    if (s_[pos_] != '"') throw std::runtime_error("Expected '\"'");
+  bool ParseString(std::string* out, std::string* err) {
+    if (pos_ >= s_.size() || s_[pos_] != '"') {
+      *err = "Expected '\"'";
+      return false;
+    }
     ++pos_;
-    std::string out;
+    out->clear();
     while (pos_ < s_.size()) {
       char c = s_[pos_++];
-      if (c == '"') return out;
+      if (c == '"') return true;
       if (c == '\\') {
-        if (pos_ >= s_.size()) throw std::runtime_error("Bad escape");
+        if (pos_ >= s_.size()) {
+          *err = "Bad escape";
+          return false;
+        }
         char e = s_[pos_++];
-        if (e == '"' || e == '\\' || e == '/')
-          out.push_back(e);
-        else if (e == 'n')
-          out.push_back('\n');
-        else if (e == 't')
-          out.push_back('\t');
-        else if (e == 'r')
-          out.push_back('\r');
-        else
-          out.push_back(e);
+        if (e == '"' || e == '\\' || e == '/') {
+          out->push_back(e);
+        } else if (e == 'n') {
+          out->push_back('\n');
+        } else if (e == 't') {
+          out->push_back('\t');
+        } else if (e == 'r') {
+          out->push_back('\r');
+        } else {
+          out->push_back(e);
+        }
       } else {
-        out.push_back(c);
+        out->push_back(c);
       }
     }
-    throw std::runtime_error("Unterminated string");
+    *err = "Unterminated string";
+    return false;
   }
 
-  JsonValue ParseNumber() {
+  bool ParseNumber(JsonValue* out, std::string* err) {
     const size_t start = pos_;
     bool is_float = false;
     if (s_[pos_] == '-') ++pos_;
@@ -529,55 +537,96 @@ class JsonParser {
       }
     }
     const std::string tok = s_.substr(start, pos_ - start);
-    if (is_float) return JsonValue{std::stod(tok)};
-    return JsonValue{static_cast<int64_t>(std::stoll(tok))};
+    if (tok.empty()) {
+      *err = "Invalid JSON number";
+      return false;
+    }
+    char* end_ptr = nullptr;
+    if (is_float) {
+      double v = std::strtod(tok.c_str(), &end_ptr);
+      if (end_ptr != tok.c_str() + tok.size()) {
+        *err = "Invalid float token: " + tok;
+        return false;
+      }
+      *out = JsonValue{v};
+    } else {
+      long long v = std::strtoll(tok.c_str(), &end_ptr, 10);
+      if (end_ptr != tok.c_str() + tok.size()) {
+        *err = "Invalid int token: " + tok;
+        return false;
+      }
+      *out = JsonValue{static_cast<int64_t>(v)};
+    }
+    return true;
   }
 
-  JsonValue ParseArray() {
-    ++pos_;  // '['
+  bool ParseArray(JsonValue* out, std::string* err) {
+    ++pos_;
     JsonValue::Array arr;
     SkipWs();
     if (pos_ < s_.size() && s_[pos_] == ']') {
       ++pos_;
-      return JsonValue{std::move(arr)};
+      *out = JsonValue{std::move(arr)};
+      return true;
     }
     while (true) {
-      arr.push_back(ParseValue());
+      JsonValue elem;
+      if (!ParseValue(&elem, err)) return false;
+      arr.push_back(std::move(elem));
       SkipWs();
-      if (pos_ >= s_.size()) throw std::runtime_error("Unterminated array");
+      if (pos_ >= s_.size()) {
+        *err = "Unterminated array";
+        return false;
+      }
       if (s_[pos_] == ']') {
         ++pos_;
-        return JsonValue{std::move(arr)};
+        *out = JsonValue{std::move(arr)};
+        return true;
       }
-      if (s_[pos_] != ',') throw std::runtime_error("Expected ',' in array");
+      if (s_[pos_] != ',') {
+        *err = "Expected ',' in array";
+        return false;
+      }
       ++pos_;
     }
   }
 
-  JsonValue ParseObject() {
-    ++pos_;  // '{'
+  bool ParseObject(JsonValue* out, std::string* err) {
+    ++pos_;
     JsonValue::Object obj;
     SkipWs();
     if (pos_ < s_.size() && s_[pos_] == '}') {
       ++pos_;
-      return JsonValue{std::move(obj)};
+      *out = JsonValue{std::move(obj)};
+      return true;
     }
     while (true) {
       SkipWs();
-      std::string key = ParseString();
+      std::string key;
+      if (!ParseString(&key, err)) return false;
       SkipWs();
       if (pos_ >= s_.size() || s_[pos_] != ':') {
-        throw std::runtime_error("Expected ':' in object");
+        *err = "Expected ':' in object";
+        return false;
       }
       ++pos_;
-      obj.emplace(std::move(key), ParseValue());
+      JsonValue val;
+      if (!ParseValue(&val, err)) return false;
+      obj.emplace(std::move(key), std::move(val));
       SkipWs();
-      if (pos_ >= s_.size()) throw std::runtime_error("Unterminated object");
+      if (pos_ >= s_.size()) {
+        *err = "Unterminated object";
+        return false;
+      }
       if (s_[pos_] == '}') {
         ++pos_;
-        return JsonValue{std::move(obj)};
+        *out = JsonValue{std::move(obj)};
+        return true;
       }
-      if (s_[pos_] != ',') throw std::runtime_error("Expected ',' in object");
+      if (s_[pos_] != ',') {
+        *err = "Expected ',' in object";
+        return false;
+      }
       ++pos_;
     }
   }
@@ -590,18 +639,19 @@ inline std::string EscapeJson(const std::string& in) {
   std::string out;
   out.reserve(in.size() + 8);
   for (char c : in) {
-    if (c == '"')
+    if (c == '"') {
       out += "\\\"";
-    else if (c == '\\')
+    } else if (c == '\\') {
       out += "\\\\";
-    else if (c == '\n')
+    } else if (c == '\n') {
       out += "\\n";
-    else if (c == '\r')
+    } else if (c == '\r') {
       out += "\\r";
-    else if (c == '\t')
+    } else if (c == '\t') {
       out += "\\t";
-    else
+    } else {
       out.push_back(c);
+    }
   }
   return out;
 }
@@ -615,71 +665,100 @@ inline double NowMs() {
 
 }  // namespace detail
 
-// Parses `aeb.layer.workload_plan/1` JSON file into a list of `WorkloadSpec`.
-inline std::vector<WorkloadSpec> LoadWorkloadPlan(const std::string& path) {
+// Parses `aeb.layer.workload_plan/1` JSON file into `out` (no exceptions).
+inline AdapterStatus LoadWorkloadPlan(const std::string& path,
+                                      std::vector<WorkloadSpec>* out) {
+  out->clear();
   std::ifstream in(path);
-  if (!in) throw std::runtime_error("Cannot open workload plan: " + path);
+  if (!in) return AdapterStatus::Error("Cannot open workload plan: " + path);
   std::ostringstream ss;
   ss << in.rdbuf();
-  const auto root = detail::JsonParser(ss.str()).Parse();
-  const auto& obj = root.AsObject();
-  if (obj.at("schema").AsString() != "aeb.layer.workload_plan/1") {
-    throw std::runtime_error("Unsupported workload plan schema");
+  detail::JsonValue root;
+  std::string err;
+  if (!detail::JsonParser(ss.str()).Parse(&root, &err) || !root.IsObject()) {
+    return AdapterStatus::Error("JSON parse failed: " + err);
   }
-  std::vector<WorkloadSpec> specs;
-  for (const auto& item : obj.at("cases").AsArray()) {
+  const auto& obj = root.AsObject();
+  auto schema_it = obj.find("schema");
+  if (schema_it == obj.end() || !schema_it->second.IsString() ||
+      schema_it->second.AsString() != "aeb.layer.workload_plan/1") {
+    return AdapterStatus::Error("Unsupported workload plan schema");
+  }
+  auto cases_it = obj.find("cases");
+  if (cases_it == obj.end() || !cases_it->second.IsArray()) {
+    return AdapterStatus::Error("Workload plan missing 'cases' array");
+  }
+  for (const auto& item : cases_it->second.AsArray()) {
+    if (!item.IsObject()) continue;
     const auto& c = item.AsObject();
+    auto cid_it = c.find("case_id");
+    auto kind_it = c.find("kind");
+    if (cid_it == c.end() || !cid_it->second.IsString() || kind_it == c.end() ||
+        !kind_it->second.IsString()) {
+      return AdapterStatus::Error("Case missing string 'case_id' or 'kind'");
+    }
     WorkloadSpec ws;
-    ws.case_id = c.at("case_id").AsString();
-    ws.kind = c.at("kind").AsString();
+    ws.case_id = cid_it->second.AsString();
+    ws.kind = kind_it->second.AsString();
     if (auto it = c.find("params"); it != c.end() && it->second.IsObject()) {
       for (const auto& [k, v] : it->second.AsObject()) {
-        if (v.IsBool())
+        if (v.IsBool()) {
           ws.params[k] = std::get<bool>(v.data);
-        else if (v.IsInt())
+        } else if (v.IsInt()) {
           ws.params[k] = v.AsInt();
-        else if (v.IsDouble())
+        } else if (v.IsDouble()) {
           ws.params[k] = v.AsNumber();
-        else if (v.IsString())
+        } else if (v.IsString()) {
           ws.params[k] = v.AsString();
+        }
       }
     }
     if (auto it = c.find("dtype_profile");
         it != c.end() && it->second.IsObject()) {
       const auto& dp = it->second.AsObject();
-      if (dp.count("name")) ws.dtype_profile.name = dp.at("name").AsString();
-      if (dp.count("weight_dtype")) {
-        ws.dtype_profile.weight_dtype = dp.at("weight_dtype").AsString();
+      if (auto f = dp.find("name"); f != dp.end() && f->second.IsString()) {
+        ws.dtype_profile.name = f->second.AsString();
       }
-      if (dp.count("activation_dtype")) {
-        ws.dtype_profile.activation_dtype =
-            dp.at("activation_dtype").AsString();
+      if (auto f = dp.find("weight_dtype");
+          f != dp.end() && f->second.IsString()) {
+        ws.dtype_profile.weight_dtype = f->second.AsString();
       }
-      if (dp.count("accumulator_dtype")) {
-        ws.dtype_profile.accumulator_dtype =
-            dp.at("accumulator_dtype").AsString();
+      if (auto f = dp.find("activation_dtype");
+          f != dp.end() && f->second.IsString()) {
+        ws.dtype_profile.activation_dtype = f->second.AsString();
       }
-      if (dp.count("kv_dtype")) {
-        ws.dtype_profile.kv_dtype = dp.at("kv_dtype").AsString();
+      if (auto f = dp.find("accumulator_dtype");
+          f != dp.end() && f->second.IsString()) {
+        ws.dtype_profile.accumulator_dtype = f->second.AsString();
       }
-      if (dp.count("block_size")) {
-        ws.dtype_profile.block_size =
-            static_cast<int>(dp.at("block_size").AsInt());
+      if (auto f = dp.find("kv_dtype"); f != dp.end() && f->second.IsString()) {
+        ws.dtype_profile.kv_dtype = f->second.AsString();
       }
-      if (dp.count("bits_per_weight")) {
-        ws.dtype_profile.bits_per_weight = dp.at("bits_per_weight").AsNumber();
+      if (auto f = dp.find("block_size");
+          f != dp.end() && (f->second.IsInt() || f->second.IsDouble())) {
+        ws.dtype_profile.block_size = static_cast<int>(f->second.AsInt());
+      }
+      if (auto f = dp.find("bits_per_weight");
+          f != dp.end() && (f->second.IsInt() || f->second.IsDouble())) {
+        ws.dtype_profile.bits_per_weight = f->second.AsNumber();
       }
       if (auto ro = dp.find("role_overrides");
           ro != dp.end() && ro->second.IsObject()) {
         for (const auto& [role, rval] : ro->second.AsObject()) {
+          if (!rval.IsObject()) continue;
           const auto& robj = rval.AsObject();
+          auto dt_it = robj.find("dtype");
+          if (dt_it == robj.end() || !dt_it->second.IsString()) continue;
           RoleDtypeOverride ov;
-          ov.dtype = robj.at("dtype").AsString();
-          if (robj.count("bits_per_element")) {
-            ov.bits_per_element = robj.at("bits_per_element").AsNumber();
+          ov.dtype = dt_it->second.AsString();
+          if (auto b = robj.find("bits_per_element");
+              b != robj.end() && (b->second.IsInt() || b->second.IsDouble())) {
+            ov.bits_per_element = b->second.AsNumber();
           }
-          if (robj.count("block_size")) {
-            ov.block_size = static_cast<int>(robj.at("block_size").AsInt());
+          if (auto bs = robj.find("block_size");
+              bs != robj.end() &&
+              (bs->second.IsInt() || bs->second.IsDouble())) {
+            ov.block_size = static_cast<int>(bs->second.AsInt());
           }
           ws.dtype_profile.role_overrides[role] = std::move(ov);
         }
@@ -687,23 +766,29 @@ inline std::vector<WorkloadSpec> LoadWorkloadPlan(const std::string& path) {
     }
     if (auto it = c.find("regime"); it != c.end() && it->second.IsObject()) {
       const auto& r = it->second.AsObject();
-      if (r.count("mode")) ws.regime.mode = r.at("mode").AsString();
-      if (r.count("batch_size")) {
-        ws.regime.batch_size = static_cast<int>(r.at("batch_size").AsInt());
+      if (auto f = r.find("mode"); f != r.end() && f->second.IsString()) {
+        ws.regime.mode = f->second.AsString();
       }
-      if (r.count("seq_len")) {
-        ws.regime.seq_len = static_cast<int>(r.at("seq_len").AsInt());
+      if (auto f = r.find("batch_size");
+          f != r.end() && (f->second.IsInt() || f->second.IsDouble())) {
+        ws.regime.batch_size = static_cast<int>(f->second.AsInt());
       }
-      if (r.count("kv_len")) {
-        ws.regime.kv_len = static_cast<int>(r.at("kv_len").AsInt());
+      if (auto f = r.find("seq_len");
+          f != r.end() && (f->second.IsInt() || f->second.IsDouble())) {
+        ws.regime.seq_len = static_cast<int>(f->second.AsInt());
       }
-      if (r.count("threads")) {
-        ws.regime.threads = static_cast<int>(r.at("threads").AsInt());
+      if (auto f = r.find("kv_len");
+          f != r.end() && (f->second.IsInt() || f->second.IsDouble())) {
+        ws.regime.kv_len = static_cast<int>(f->second.AsInt());
+      }
+      if (auto f = r.find("threads");
+          f != r.end() && (f->second.IsInt() || f->second.IsDouble())) {
+        ws.regime.threads = static_cast<int>(f->second.AsInt());
       }
     }
-    specs.push_back(std::move(ws));
+    out->push_back(std::move(ws));
   }
-  return specs;
+  return AdapterStatus::Ok();
 }
 
 // -----------------------------------------------------------------------------
@@ -807,10 +892,9 @@ inline std::vector<CaseResult> RunWorkloadPlan(
   return results;
 }
 
-inline void WriteAdapterResultsJson(const std::string& out_path,
-                                    const std::string& adapter_name,
-                                    const std::string& machine,
-                                    const std::vector<CaseResult>& results) {
+inline AdapterStatus WriteAdapterResultsJson(
+    const std::string& out_path, const std::string& adapter_name,
+    const std::string& machine, const std::vector<CaseResult>& results) {
   std::ostringstream os;
   os << std::fixed << std::setprecision(6);
   os << "{\n"
@@ -845,11 +929,14 @@ inline void WriteAdapterResultsJson(const std::string& out_path,
 
   if (out_path.empty() || out_path == "-") {
     std::cout << os.str();
-  } else {
-    std::ofstream f(out_path);
-    if (!f) throw std::runtime_error("Cannot write results JSON: " + out_path);
-    f << os.str();
+    return AdapterStatus::Ok();
   }
+  std::ofstream f(out_path);
+  if (!f) {
+    return AdapterStatus::Error("Cannot write results JSON: " + out_path);
+  }
+  f << os.str();
+  return AdapterStatus::Ok();
 }
 
 }  // namespace aeb::layer

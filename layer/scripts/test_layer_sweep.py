@@ -285,6 +285,7 @@ class CppReferenceAdapterEndToEndTest(unittest.TestCase):
       subprocess.check_call([
           compiler,
           "-std=c++17",
+          "-fno-exceptions",
           "-O2",
           "-Wall",
           "-Wextra",
